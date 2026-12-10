@@ -1,0 +1,52 @@
+name: Build m32 LineageOS 24 KernelSU-Next
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - lineage-24.0-ksu-m32
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout kernel and KernelSU-Next submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git libelf-dev dwarves libssl-dev lz4 python3 tar xz-utils zip zstd
+
+      - name: Download ZyCromerZ Clang 14.0.6
+        run: |
+          mkdir -p "$HOME/zyc-clang"
+          curl -fsSL https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20250704-release/Clang-14.0.6-20250704.tar.gz | tar -xz -C "$HOME/zyc-clang"
+          "$HOME/zyc-clang/bin/clang" --version
+
+      - name: Configure and compile Image.gz for m32
+        run: |
+          export PATH="$HOME/zyc-clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export ANDROID_MAJOR_VERSION=r
+          MAKE_ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip HOSTCC=clang HOSTCXX=clang++ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
+          make -j$(nproc) $MAKE_ARGS mt6768-unifiedk414_lineage_defconfig
+          make -j$(nproc) $MAKE_ARGS m32.config
+          ./scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK -e KSU_SUSFS -d TZDEV_DEPLOY_TZAR
+          make -j$(nproc) $MAKE_ARGS olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_KPROBES|CONFIG_TZDEV" out/.config || true
+          make -j$(nproc) $MAKE_ARGS KCFLAGS="-w -pipe -O3" KCPPFLAGS="-O3" Image.gz
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: m32-ksu-kernel
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/Image
+            out/.config
