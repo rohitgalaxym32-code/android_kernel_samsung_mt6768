@@ -45,9 +45,14 @@ int sec_calc_ttf(struct sec_battery_info * battery, unsigned int ttf_curr)
 			if (soc <= cv_data[i].soc)
 				break;
 		}
-		cv_time =
-		    ((cv_data[i - 1].time - cv_data[i].time) * (cv_data[i].soc - soc)
-		     / (cv_data[i].soc - cv_data[i - 1].soc)) + cv_data[i].time;
+		if (i >= battery->ttf_d->cv_data_length)
+			cv_time = cv_data[battery->ttf_d->cv_data_length - 1].time;
+		else if (i == 0)
+			cv_time = cv_data[0].time;
+		else
+			cv_time =
+			    ((cv_data[i - 1].time - cv_data[i].time) * (cv_data[i].soc - soc)
+			     / (cv_data[i].soc - cv_data[i - 1].soc)) + cv_data[i].time;
 	} else {		/* CC mode || NONE */
 		cv_time = cv_data[i].time;
 		cc_time =
@@ -89,9 +94,14 @@ int sec_calc_ttf_to_full_capacity(struct sec_battery_info *battery, unsigned int
 			if (soc <= cv_data[i].soc)
 				break;
 		}
-		cv_time =
-		    ((cv_data[i - 1].time - cv_data[i].time) * (cv_data[i].soc - soc)
-		     / (cv_data[i].soc - cv_data[i - 1].soc)) + cv_data[i].time;
+		if (i >= battery->ttf_d->cv_data_length)
+			cv_time = cv_data[battery->ttf_d->cv_data_length - 1].time;
+		else if (i == 0)
+			cv_time = cv_data[0].time;
+		else
+			cv_time =
+			    ((cv_data[i - 1].time - cv_data[i].time) * (cv_data[i].soc - soc)
+			     / (cv_data[i].soc - cv_data[i - 1].soc)) + cv_data[i].time;
 	} else {		/* CC mode || NONE */
 		cv_time = cv_data[i].time;
 		cc_time =
@@ -327,14 +337,14 @@ void ttf_work_start(struct sec_battery_info *battery)
 int ttf_display(struct sec_battery_info *battery)
 {
 	if (battery->capacity == 100)
-			return 0;
+		return 0;
 
 	if (((battery->status == POWER_SUPPLY_STATUS_CHARGING) ||
 		(battery->status == POWER_SUPPLY_STATUS_FULL && battery->capacity != 100)) &&
 		is_ttf_thermal_zone(battery->thermal_zone))
 		return battery->ttf_d->timetofull;
 	else
-		return 0;
+		return -1;
 }
 
 void ttf_init(struct sec_battery_info *battery)

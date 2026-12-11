@@ -4220,14 +4220,14 @@ static int get_system_current(struct pca9468_charger *pca9468)
 		goto error;
 	}
 
-	/* get the charging current */
+	/* get the charging current (battery power_supply reports uA) */
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
 	power_supply_put(psy);
 	if (ret < 0) {
 		dev_err(pca9468->dev, "Cannot get battery current from FG\n");
 		goto error;
 	}
-	ibat = val.intval;
+	ibat = val.intval / 1000;
 
 	/* calculate the system current */
 	/* get input current */

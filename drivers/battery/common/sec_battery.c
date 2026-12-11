@@ -85,6 +85,12 @@ static enum power_supply_property sec_power_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 };
 
+static enum power_supply_property sec_usb_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+};
+
 static enum power_supply_property sec_wireless_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -93,6 +99,8 @@ static enum power_supply_property sec_wireless_props[] = {
 static enum power_supply_property sec_ac_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 };
 
 static char *supply_list[] = {
@@ -5651,10 +5659,12 @@ static int sec_bat_get_property(struct power_supply *psy,
 		val->intval = battery->voltage_avg * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = battery->current_now;
+		/* current value should be in uA */
+		val->intval = battery->current_now * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
-		val->intval = battery->current_avg;
+		/* current value should be in uA */
+		val->intval = battery->current_avg * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -5795,36 +5805,126 @@ static int sec_bat_get_property(struct power_supply *psy,
 	return 0;
 }
 
+static bool sec_usb_is_online(struct sec_battery_info *battery)
+{
+	if ((battery->health == POWER_SUPPLY_HEALTH_OVERVOLTAGE) ||
+		(battery->health == POWER_SUPPLY_HEALTH_UNDERVOLTAGE) ||
+		is_slate_mode(battery))
+		return false;
+
+	switch (battery->wire_status) {
+	case SEC_BATTERY_CABLE_USB:
+	case SEC_BATTERY_CABLE_USB_CDP:
+		return true;
+	case SEC_BATTERY_CABLE_PDIC:
+		return battery->pd_usb_attached;
+	default:
+		return false;
+	}
+}
+
+static bool sec_ac_is_online(struct sec_battery_info *battery)
+{
+	bool online = false;
+
+	if ((battery->health == POWER_SUPPLY_HEALTH_OVERVOLTAGE) ||
+		(battery->health == POWER_SUPPLY_HEALTH_UNDERVOLTAGE))
+		return false;
+
+	switch (battery->cable_type) {
+	case SEC_BATTERY_CABLE_TA:
+	case SEC_BATTERY_CABLE_UARTOFF:
+	case SEC_BATTERY_CABLE_LAN_HUB:
+	case SEC_BATTERY_CABLE_UNKNOWN:
+	case SEC_BATTERY_CABLE_PREPARE_TA:
+	case SEC_BATTERY_CABLE_9V_ERR:
+	case SEC_BATTERY_CABLE_9V_UNKNOWN:
+	case SEC_BATTERY_CABLE_9V_TA:
+	case SEC_BATTERY_CABLE_12V_TA:
+	case SEC_BATTERY_CABLE_HMT_CONNECTED:
+	case SEC_BATTERY_CABLE_HMT_CHARGE:
+	case SEC_BATTERY_CABLE_HV_TA_CHG_LIMIT:
+	case SEC_BATTERY_CABLE_QC20:
+	case SEC_BATTERY_CABLE_QC30:
+	case SEC_BATTERY_CABLE_TIMEOUT:
+	case SEC_BATTERY_CABLE_SMART_OTG:
+	case SEC_BATTERY_CABLE_SMART_NOTG:
+	case SEC_BATTERY_CABLE_POGO:
+	case SEC_BATTERY_CABLE_9V_POGO:
+	case SEC_BATTERY_CABLE_PDIC_APDO:
+		online = true;
+		break;
+	case SEC_BATTERY_CABLE_PDIC:
+		online = !battery->pd_usb_attached;
+		break;
+	default:
+		online = false;
+		break;
+	}
+	if (lpcharge && (battery->misc_event & BATT_MISC_EVENT_UNDEFINED_RANGE_TYPE))
+		online = true;
+	return online;
+}
+
+static int sec_get_wired_voltage_max_volts(struct sec_battery_info *battery)
+{
+	int v = battery->input_voltage;
+
+	if (v <= 0 || v == SEC_INPUT_VOLTAGE_NONE) {
+		if (is_hv_wire_12v_type(battery->cable_type))
+			v = SEC_INPUT_VOLTAGE_12V;
+		else if (is_hv_wire_9v_type(battery->cable_type) ||
+			 is_pd_apdo_wire_type(battery->cable_type))
+			v = SEC_INPUT_VOLTAGE_9V;
+		else
+			v = SEC_INPUT_VOLTAGE_5V;
+	}
+	return v;
+}
+
+static int sec_get_wired_current_max_ua(struct sec_battery_info *battery, int v_volts)
+{
+	int curr = battery->input_current;
+
+	if (curr <= 0 && battery->cable_type >= 0 &&
+	    battery->cable_type < SEC_BATTERY_CABLE_MAX)
+		curr = battery->pdata->charging_current[battery->cable_type].input_current_limit;
+
+#if defined(CONFIG_PDIC_NOTIFIER)
+	if (is_pd_apdo_wire_type(battery->cable_type) && battery->pd_list.now_isApdo &&
+	    battery->pd_max_charge_power > 0 && v_volts > 0) {
+		int pd_curr = battery->pd_max_charge_power / v_volts;
+
+		if (pd_curr > curr)
+			curr = pd_curr;
+	}
+#endif
+	return curr > 0 ? curr * 1000 : 0;
+}
+
 static int sec_usb_get_property(struct power_supply *psy,
 				enum power_supply_property psp,
 				union power_supply_propval *val)
 {
 	struct sec_battery_info *battery = power_supply_get_drvdata(psy);
+	bool online = sec_usb_is_online(battery);
 
-	if (psp != POWER_SUPPLY_PROP_ONLINE)
-		return -EINVAL;
-
-	if ((battery->health == POWER_SUPPLY_HEALTH_OVERVOLTAGE) ||
-		(battery->health == POWER_SUPPLY_HEALTH_UNDERVOLTAGE)) {
-		val->intval = 0;
-		return 0;
-	}
-	/* Set enable=1 only if the USB charger is connected */
-	switch (battery->wire_status) {
-	case SEC_BATTERY_CABLE_USB:
-	case SEC_BATTERY_CABLE_USB_CDP:
-		val->intval = 1;
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = online ? 1 : 0;
 		break;
-	case SEC_BATTERY_CABLE_PDIC:
-		val->intval = (battery->pd_usb_attached) ? 1:0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = online ?
+			sec_get_wired_current_max_ua(battery,
+				sec_get_wired_voltage_max_volts(battery)) : 0;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = online ?
+			sec_get_wired_voltage_max_volts(battery) * 1000000 : 0;
 		break;
 	default:
-		val->intval = 0;
-		break;
+		return -EINVAL;
 	}
-
-	if (is_slate_mode(battery))
-		val->intval = 0;
 	return 0;
 }
 
@@ -5833,51 +5933,23 @@ static int sec_ac_get_property(struct power_supply *psy,
 				union power_supply_propval *val)
 {
 	struct sec_battery_info *battery = power_supply_get_drvdata(psy);
+	bool online = sec_ac_is_online(battery);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		if ((battery->health == POWER_SUPPLY_HEALTH_OVERVOLTAGE) ||
-				(battery->health == POWER_SUPPLY_HEALTH_UNDERVOLTAGE)) {
-			val->intval = 0;
-			return 0;
-		}
-
-		/* Set enable=1 only if the AC charger is connected */
-		switch (battery->cable_type) {
-		case SEC_BATTERY_CABLE_TA:
-		case SEC_BATTERY_CABLE_UARTOFF:
-		case SEC_BATTERY_CABLE_LAN_HUB:
-		case SEC_BATTERY_CABLE_UNKNOWN:
-		case SEC_BATTERY_CABLE_PREPARE_TA:
-		case SEC_BATTERY_CABLE_9V_ERR:
-		case SEC_BATTERY_CABLE_9V_UNKNOWN:
-		case SEC_BATTERY_CABLE_9V_TA:
-		case SEC_BATTERY_CABLE_12V_TA:
-		case SEC_BATTERY_CABLE_HMT_CONNECTED:
-		case SEC_BATTERY_CABLE_HMT_CHARGE:
-		case SEC_BATTERY_CABLE_HV_TA_CHG_LIMIT:
-		case SEC_BATTERY_CABLE_QC20:
-		case SEC_BATTERY_CABLE_QC30:
-		case SEC_BATTERY_CABLE_TIMEOUT:
-		case SEC_BATTERY_CABLE_SMART_OTG:
-		case SEC_BATTERY_CABLE_SMART_NOTG:
-		case SEC_BATTERY_CABLE_POGO:
-		case SEC_BATTERY_CABLE_9V_POGO:
-		case SEC_BATTERY_CABLE_PDIC_APDO:
-			val->intval = 1;
-			break;
-		case SEC_BATTERY_CABLE_PDIC:
-			val->intval = (battery->pd_usb_attached) ? 0:1;
-			break;
-		default:
-			val->intval = 0;
-			break;
-		}
-		if (lpcharge && (battery->misc_event & BATT_MISC_EVENT_UNDEFINED_RANGE_TYPE))
-			val->intval = 1;
+		val->intval = online ? 1 : 0;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		val->intval = battery->chg_temp;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = online ?
+			sec_get_wired_current_max_ua(battery,
+				sec_get_wired_voltage_max_volts(battery)) : 0;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = online ?
+			sec_get_wired_voltage_max_volts(battery) * 1000000 : 0;
 		break;
 	default:
 		return -EINVAL;
@@ -7443,8 +7515,8 @@ static const struct power_supply_desc battery_power_supply_desc = {
 static const struct power_supply_desc usb_power_supply_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
-	.properties = sec_power_props,
-	.num_properties = ARRAY_SIZE(sec_power_props),
+	.properties = sec_usb_props,
+	.num_properties = ARRAY_SIZE(sec_usb_props),
 	.get_property = sec_usb_get_property,
 };
 
