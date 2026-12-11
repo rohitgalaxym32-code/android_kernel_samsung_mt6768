@@ -560,6 +560,7 @@ void icmp6_send(struct sk_buff *skb, u8 type, u8 code, __u32 info,
 	ipc6.hlimit = ip6_sk_dst_hoplimit(np, &fl6, dst);
 	ipc6.dontfrag = np->dontfrag;
 	ipc6.opt = NULL;
+	ipc6.gso_size = 0;
 
 	msg.skb = skb;
 	msg.offset = skb_network_offset(skb);
@@ -739,6 +740,7 @@ static void icmpv6_echo_reply(struct sk_buff *skb)
 	ipc6.tclass = ipv6_get_dsfield(ipv6_hdr(skb));
 	ipc6.dontfrag = np->dontfrag;
 	ipc6.opt = NULL;
+	ipc6.gso_size = 0;
 
 	err = ip6_append_data(sk, icmpv6_getfrag, &msg, skb->len + sizeof(struct icmp6hdr),
 				sizeof(struct icmp6hdr), &ipc6, &fl6,

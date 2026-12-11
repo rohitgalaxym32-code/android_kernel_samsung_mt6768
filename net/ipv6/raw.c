@@ -785,7 +785,7 @@ static int rawv6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	struct dst_entry *dst = NULL;
 	struct raw6_frag_vec rfv;
 	struct flowi6 fl6;
-	struct sockcm_cookie sockc;
+	struct sockcm_cookie sockc = { 0 };
 	struct ipcm6_cookie ipc6;
 	int addr_len = msg->msg_namelen;
 	int hdrincl;
@@ -821,6 +821,7 @@ static int rawv6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	ipc6.tclass = -1;
 	ipc6.dontfrag = -1;
 	ipc6.opt = NULL;
+	ipc6.gso_size = 0;
 
 	if (sin6) {
 		if (addr_len < SIN6_LEN_RFC2133)

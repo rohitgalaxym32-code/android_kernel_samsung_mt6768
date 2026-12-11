@@ -1195,13 +1195,12 @@ int udpv6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	int connected = 0;
 	int is_udplite = IS_UDPLITE(sk);
 	int (*getfrag)(void *, char *, int, int, int, struct sk_buff *);
-	struct sockcm_cookie sockc;
+	struct sockcm_cookie sockc = { .tsflags = sk->sk_tsflags };
 
 	ipc6.hlimit = -1;
 	ipc6.tclass = -1;
 	ipc6.dontfrag = -1;
 	ipc6.gso_size = up->gso_size;
-	sockc.tsflags = sk->sk_tsflags;
 
 	/* destination address check */
 	if (sin6) {

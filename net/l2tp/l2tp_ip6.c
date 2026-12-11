@@ -548,6 +548,7 @@ static int l2tp_ip6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	ipc6.hlimit = -1;
 	ipc6.tclass = -1;
 	ipc6.dontfrag = -1;
+	ipc6.gso_size = 0;
 
 	if (lsa) {
 		if (addr_len < SIN6_LEN_RFC2133)
