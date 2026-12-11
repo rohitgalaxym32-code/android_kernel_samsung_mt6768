@@ -16,6 +16,12 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Unshallow KernelSU-Next submodule with tags
+        run: |
+          git -C KernelSU fetch --unshallow --tags 2>/dev/null || git -C KernelSU fetch --tags --depth=10000
+          echo "KSU commit count: $(git -C KernelSU rev-list --count HEAD)"
+          echo "KSU describe: $(git -C KernelSU describe --tags --abbrev=0)"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -36,9 +42,15 @@ jobs:
           MAKE_ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip HOSTCC=clang HOSTCXX=clang++ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
           make -j$(nproc) $MAKE_ARGS mt6768-unifiedk414_lineage_defconfig
           make -j$(nproc) $MAKE_ARGS m32.config
-          ./scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK -e KSU_SUSFS -d TZDEV_DEPLOY_TZAR
+          ./scripts/config --file out/.config \
+            -e KSU -e KSU_MANUAL_HOOK -e KSU_SUSFS -d TZDEV_DEPLOY_TZAR \
+            -e ARM64_LSE_ATOMICS -e JUMP_LABEL \
+            -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED \
+            -d INIT_STACK_NONE -e INIT_STACK_ALL \
+            -e TCP_CONG_BBR -e NET_SCH_FQ -d DEFAULT_BIC -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr \
+            -e CRYPTO_CRC32_ARM64_CE -e CRYPTO_GHASH_ARM64_CE -e CRYPTO_AES_ARM64_CE_CCM -e CRYPTO_LZ4HC
           make -j$(nproc) $MAKE_ARGS olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_KPROBES|CONFIG_TZDEV" out/.config || true
+          grep -E "CONFIG_KSU=|CONFIG_KSU_SUSFS=|CONFIG_LOCALVERSION=|CONFIG_ARM64_LSE_ATOMICS=|CONFIG_JUMP_LABEL=|CONFIG_SLAB_FREELIST|CONFIG_INIT_STACK|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_CRYPTO_CRC32_ARM64_CE=" out/.config || true
           make -j$(nproc) $MAKE_ARGS KCFLAGS="-w -pipe -O3" KCPPFLAGS="-O3" Image.gz
           ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
 
