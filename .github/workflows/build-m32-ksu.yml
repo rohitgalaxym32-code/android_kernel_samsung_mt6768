@@ -46,7 +46,7 @@ jobs:
             -e KSU -e KSU_MANUAL_HOOK -e KSU_SUSFS -d TZDEV_DEPLOY_TZAR \
             -d ARM64_LSE_ATOMICS -e JUMP_LABEL \
             -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED \
-            -d INIT_STACK_NONE -e INIT_STACK_ALL \
+            -e INIT_STACK_NONE -d INIT_STACK_ALL \
             -e TCP_CONG_BBR -e NET_SCH_FQ -d DEFAULT_BIC -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr \
             -e CRYPTO_CRC32_ARM64_CE -e CRYPTO_GHASH_ARM64_CE -e CRYPTO_AES_ARM64_CE_CCM -e CRYPTO_LZ4HC
           make -j$(nproc) $MAKE_ARGS olddefconfig
