@@ -41,6 +41,7 @@
 #include <linux/uaccess.h>
 #include <linux/fs.h>
 #include <linux/atomic.h>
+#include <linux/math64.h>
 #include <linux/types.h>
 
 #include "kd_camera_typedef.h"
@@ -231,7 +232,8 @@ static struct imgsensor_info_struct imgsensor_info = {
 	},
 	.margin = 10,
 	.min_shutter = 8,
-	.max_frame_length = 0xFFFF,
+	/* Extended via 0x0702 (FLL_LSHIFT) / 0x0704 (CIT_LSHIFT) up to 2^11 */
+	.max_frame_length = 0x1F0000,
 
 	.min_gain = 73,
 	.max_gain = 4096,
@@ -551,12 +553,19 @@ static bool check_flow_of_gc607(void)
 
 static void set_dummy(void)
 {
+	kal_uint32 fll = imgsensor.frame_length;
+	kal_uint8 lshift = 0;
+
 	pr_debug("dummyline = %d, dummypixels = %d\n",
 		imgsensor.dummy_line, imgsensor.dummy_pixel);
 
-	write_cmos_sensor_8(0x702, 0); // FLL Lshift addr
-	write_cmos_sensor_8(0x704, 0); // CIT Lshift addr
-	write_cmos_sensor(0x0340, imgsensor.frame_length);
+	while ((fll >> lshift) > 0xFFFF && lshift < 11)
+		lshift++;
+	fll >>= lshift;
+
+	write_cmos_sensor_8(0x702, lshift); // FLL Lshift addr
+	write_cmos_sensor_8(0x704, lshift); // CIT Lshift addr
+	write_cmos_sensor(0x0340, fll & 0xFFFF);
 	write_cmos_sensor(0x0342, imgsensor.line_length);
 }
 
@@ -727,71 +736,83 @@ static kal_uint32 streaming_control(kal_bool enable)
 	return ERROR_NONE;
 }
 
-static void write_shutter(kal_uint32 shutter)
+static void s5kgw3_program_shutter_fll(kal_uint32 shutter, kal_uint32 req_frame_length)
 {
+	static kal_uint32 last_logged_shutter;
+	static kal_uint32 last_logged_fll;
 	kal_uint32 realtime_fps = 0;
-	kal_uint32 target_exp = 0;
-	kal_uint32 target_frame_duration = 0;
 	kal_uint32 frame_length_lines = 0;
 	kal_uint32 cit_lshift_val = 0;
 	kal_uint32 cit_lshift_count = 0;
+	kal_uint32 pclk_khz = imgsensor.pclk / 1000U;
+	kal_uint32 line_length_pck = imgsensor.line_length;
+	u64 target_frame_duration_us = 0;
 
-	kal_uint32 min_fine_int = 0;
-	kal_uint32 vt_pic_clk_freq_mhz = 0;
-	kal_uint32 line_length_pck = 0;
+	if (!pclk_khz || !line_length_pck)
+		return;
 
-	vt_pic_clk_freq_mhz = imgsensor.pclk / (1000 * 1000);
-	line_length_pck = imgsensor.line_length;
-	min_fine_int = 0x0100;
+	target_frame_duration_us = div_u64(
+		(u64)req_frame_length * (u64)line_length_pck * 1000ULL, pclk_khz);
 
-	target_exp = ((shutter * line_length_pck) + min_fine_int) / vt_pic_clk_freq_mhz;
-
-	spin_lock(&imgsensor_drv_lock);
-	if (shutter > imgsensor.min_frame_length - imgsensor_info.margin)
-		imgsensor.frame_length = shutter + imgsensor_info.margin;
-	else
-		imgsensor.frame_length = imgsensor.min_frame_length;
-	if (imgsensor.frame_length > imgsensor_info.max_frame_length)
-		imgsensor.frame_length = imgsensor_info.max_frame_length;
-	spin_unlock(&imgsensor_drv_lock);
-	shutter = (shutter < imgsensor_info.min_shutter) ? imgsensor_info.min_shutter : shutter;
-	shutter = (shutter > (imgsensor_info.max_frame_length - imgsensor_info.margin)) ? (imgsensor_info.max_frame_length - imgsensor_info.margin) : shutter;
-
-	if (sIsNightHyperlapse) {
-		// fps = 1/1.5
-		// frame_length = pclk / (line_length * fps)
-		imgsensor.frame_length = (((imgsensor.pclk / (1000 * 1000)) * (1500000))/imgsensor.line_length);
-	}
-	target_frame_duration = ((imgsensor.frame_length * imgsensor.line_length) / (imgsensor.pclk / 1000000));
-
-	if (target_frame_duration > 100000) {
-		int max_coarse_integration_time =
+	if (target_frame_duration_us > 100000ULL) {
+		kal_uint32 max_coarse_integration_time =
 			SENSOR_GW3_MAX_COARSE_INTEGRATION_TIME - SENSOR_GW3_COARSE_INTEGRATION_TIME_MAX_MARGIN;
+		kal_uint32 shifted_shutter = 0;
 
-		cit_lshift_val = (kal_uint32)(target_frame_duration / 100000);
-		while (cit_lshift_val > 1) {
+		cit_lshift_val = (kal_uint32)div_u64(target_frame_duration_us, 100000ULL);
+		while (cit_lshift_val > 1 && cit_lshift_count < 11) {
 			cit_lshift_val /= 2;
-			target_frame_duration /= 2;
-			target_exp /= 2;
 			cit_lshift_count++;
 		}
-		if (cit_lshift_count > 11)
-			cit_lshift_count = 11;
+		while (cit_lshift_count < 11 &&
+		       (((req_frame_length >> cit_lshift_count) > 0xFFFFU) ||
+			((shutter >> cit_lshift_count) > max_coarse_integration_time))) {
+			cit_lshift_count++;
+		}
 
-		frame_length_lines = (kal_uint32)((vt_pic_clk_freq_mhz * target_frame_duration) / line_length_pck);
+		shifted_shutter = shutter >> cit_lshift_count;
+		if (shifted_shutter < 1)
+			shifted_shutter = 1;
+		if (shifted_shutter > max_coarse_integration_time)
+			shifted_shutter = max_coarse_integration_time;
+
+		frame_length_lines = req_frame_length >> cit_lshift_count;
+		if (frame_length_lines < shifted_shutter + SENSOR_GW3_COARSE_INTEGRATION_TIME_MAX_MARGIN)
+			frame_length_lines = shifted_shutter + SENSOR_GW3_COARSE_INTEGRATION_TIME_MAX_MARGIN;
+		if (frame_length_lines > 0xFFFFU)
+			frame_length_lines = 0xFFFFU;
+
 		imgsensor.frame_length = frame_length_lines;
-
-		shutter = ((target_exp * vt_pic_clk_freq_mhz) - min_fine_int) / line_length_pck;
-		if (shutter > max_coarse_integration_time)
-			shutter = max_coarse_integration_time;
 
 		write_cmos_sensor(0x0340, imgsensor.frame_length & 0xFFFF);
 		write_cmos_sensor_8(0x702, cit_lshift_count & 0xFF); // FLL_Lshift addr
-		write_cmos_sensor_8(0x704, cit_lshift_count & 0xFF); // CIT Lshift addr
+		write_cmos_sensor_8(0x704, cit_lshift_count & 0xFF); // CIT_Lshift addr
+		write_cmos_sensor(0x0202, shifted_shutter & 0xFFFF);
+
+		if (last_logged_shutter != shutter || last_logged_fll != req_frame_length) {
+			u8 rb_fll_shift = read_cmos_sensor_8(0x0702);
+			u8 rb_cit_shift = read_cmos_sensor_8(0x0704);
+			u16 rb_fll = (read_cmos_sensor_8(0x0340) << 8) | read_cmos_sensor_8(0x0341);
+			u16 rb_cit = (read_cmos_sensor_8(0x0202) << 8) | read_cmos_sensor_8(0x0203);
+			u64 actual_exp_us = div_u64(
+				((u64)rb_cit << rb_cit_shift) * (u64)line_length_pck * 1000ULL,
+				pclk_khz);
+
+			last_logged_shutter = shutter;
+			last_logged_fll = req_frame_length;
+			pr_info("S5KGW3 longexp: req_shutter=%u req_fll=%u lshift=%u (rb 0x702=%u 0x704=%u) reg_fll=%u (rb %u) reg_cit=%u (rb %u) actual_exp=%lluus\n",
+				shutter, req_frame_length, cit_lshift_count,
+				rb_fll_shift, rb_cit_shift, imgsensor.frame_length, rb_fll,
+				shifted_shutter, rb_cit, actual_exp_us);
+		}
+		shutter = shifted_shutter;
 	} else {
+		last_logged_shutter = 0;
+		last_logged_fll = 0;
+		imgsensor.frame_length = req_frame_length;
 		if (imgsensor.autoflicker_en) {
 			realtime_fps = imgsensor.pclk /
-			imgsensor.line_length * 10 / imgsensor.frame_length;
+				imgsensor.line_length * 10 / imgsensor.frame_length;
 
 			if (realtime_fps >= 297 && realtime_fps <= 305)
 				set_max_framerate(296, 0);
@@ -807,16 +828,45 @@ static void write_shutter(kal_uint32 shutter)
 			write_cmos_sensor_8(0x702, 0); // FLL Lshift reset
 			write_cmos_sensor_8(0x704, 0); // CIT Lshift reset
 		}
+		write_cmos_sensor(0x0202, shutter & 0xFFFF);
 	}
-	write_cmos_sensor(0x0202, shutter & 0xFFFF);
 	pr_debug("Exit! shutter =%d, framelength =%d\n", shutter, imgsensor.frame_length);
+}
+
+static void write_shutter(kal_uint32 shutter)
+{
+	kal_uint32 req_frame_length = 0;
+
+	spin_lock(&imgsensor_drv_lock);
+	if (shutter > imgsensor.min_frame_length - imgsensor_info.margin)
+		req_frame_length = shutter + imgsensor_info.margin;
+	else
+		req_frame_length = imgsensor.min_frame_length;
+	if (req_frame_length > imgsensor_info.max_frame_length)
+		req_frame_length = imgsensor_info.max_frame_length;
+	imgsensor.frame_length = req_frame_length;
+	spin_unlock(&imgsensor_drv_lock);
+
+	shutter = (shutter < imgsensor_info.min_shutter) ? imgsensor_info.min_shutter : shutter;
+	shutter = (shutter > (imgsensor_info.max_frame_length - imgsensor_info.margin)) ?
+		(imgsensor_info.max_frame_length - imgsensor_info.margin) : shutter;
+
+	if (sIsNightHyperlapse && imgsensor.line_length) {
+		// fps = 1/1.5
+		req_frame_length = (kal_uint32)div_u64(
+			(u64)imgsensor.pclk * 3ULL,
+			(u64)imgsensor.line_length * 2ULL);
+		imgsensor.frame_length = req_frame_length;
+	}
+
+	s5kgw3_program_shutter_fll(shutter, req_frame_length);
 }
 
 static void set_shutter_frame_length(kal_uint32 shutter,
 			kal_uint32 frame_length)
 {
 	unsigned long flags;
-	kal_uint16 realtime_fps = 0;
+	kal_uint32 req_frame_length = 0;
 	kal_int32 dummy_line = 0;
 
 	spin_lock_irqsave(&imgsensor_drv_lock, flags);
@@ -830,41 +880,22 @@ static void set_shutter_frame_length(kal_uint32 shutter,
 	imgsensor.min_frame_length = imgsensor.frame_length;
 
 	if (shutter > imgsensor.min_frame_length - imgsensor_info.margin)
-		imgsensor.frame_length = shutter + imgsensor_info.margin;
+		req_frame_length = shutter + imgsensor_info.margin;
 	else
-		imgsensor.frame_length = imgsensor.min_frame_length;
+		req_frame_length = imgsensor.min_frame_length;
 
-	if (imgsensor.frame_length > imgsensor_info.max_frame_length)
-		imgsensor.frame_length = imgsensor_info.max_frame_length;
-
+	if (req_frame_length > imgsensor_info.max_frame_length)
+		req_frame_length = imgsensor_info.max_frame_length;
+	imgsensor.frame_length = req_frame_length;
 	spin_unlock(&imgsensor_drv_lock);
+
 	shutter = (shutter < imgsensor_info.min_shutter) ?
 		imgsensor_info.min_shutter : shutter;
 	shutter = (shutter > (imgsensor_info.max_frame_length -
 		imgsensor_info.margin)) ? (imgsensor_info.max_frame_length -
 		imgsensor_info.margin) : shutter;
 
-	if (imgsensor.autoflicker_en) {
-		realtime_fps = imgsensor.pclk /
-			imgsensor.line_length * 10 / imgsensor.frame_length;
-		if (realtime_fps >= 297 && realtime_fps <= 305)
-			set_max_framerate(296, 0);
-		else if (realtime_fps >= 147 && realtime_fps <= 150)
-			set_max_framerate(146, 0);
-		else {
-			// Extend frame length
-			write_cmos_sensor(0x0340,
-				imgsensor.frame_length & 0xffff);
-		}
-	} else {
-		// Extend frame length
-		write_cmos_sensor(0x0340, imgsensor.frame_length & 0xffff);
-	}
-
-	// Update Shutter
-	write_cmos_sensor(0x0202, shutter & 0xffff);
-	pr_info("Add for N3D! shutter =%d, framelength =%d\n",
-		shutter, imgsensor.frame_length);
+	s5kgw3_program_shutter_fll(shutter, req_frame_length);
 }
 
 /*************************************************************************
